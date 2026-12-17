@@ -98,41 +98,154 @@ export function inspect(text) {
     return { arcs: Array.isArray(json.arcUpdates) ? json.arcUpdates.length : 0, relations, facts: facts.length - relations };
 }
 
-async function report(response) {
-    if (!response.ok) return;
-    const result = inspect(replyText(await response.text()));
-    // 读不懂的返回交给小白X自己报错
-    if (!result) return;
+// ---------- 诊断记录：只留在内存里，不含接口地址和密钥 ----------
+const diag = { hooked: false, seen: 0, last: null };
+
+const ctx = () => window.SillyTavern?.getContext?.();
+
+// 当前聊天里小白X实际存下来的数量，和模型返回的对比就知道丢在哪一步
+export function storedCounts(metadata) {
+    const json = metadata?.extensions?.LittleWhiteBox?.storySummary?.json;
+    if (!json) return null;
+    const facts = (json.facts || []).filter(f => f && !f.retracted);
+    const relations = facts.filter(f => /^对.+的/.test(String(f.p || '').trim())).length;
+    return { events: (json.events || []).length, arcs: (json.arcs || []).length, relations, facts: facts.length - relations };
+}
+
+async function lwbVersion() {
+    try {
+        const res = await fetch('/scripts/extensions/third-party/LittleWhiteBox/manifest.json', { cache: 'no-store' });
+        return res.ok ? (await res.json()).version || '未知' : '没找到';
+    } catch {
+        return '没找到';
+    }
+}
+
+async function report(response, entry) {
+    entry.status = response.status;
+    const raw = await response.text();
+    entry.reply = replyText(raw) || '';
+    if (!response.ok || !entry.reply) {
+        entry.reply ||= raw.slice(0, 2000);
+        entry.result = response.ok ? '没读到正文' : '接口报错';
+        return renderDiag();
+    }
+    const result = inspect(entry.reply);
+    if (!result) {
+        entry.result = '返回的 JSON 不完整（可能被截断）';
+        window.toastr?.warning?.(entry.result, '小白X总结');
+        return renderDiag();
+    }
+    entry.result = `档案 ${result.arcs}，关系 ${result.relations}，世界状态 ${result.facts}`;
     const line = `模型返回：档案 ${result.arcs} 条，关系 ${result.relations} 条，世界状态 ${result.facts} 条`;
     console.log('[小白X总结补丁]', line);
-    const level = result.arcs && result.relations ? 'success' : 'warning';
-    window.toastr?.[level]?.(line, '小白X总结');
+    window.toastr?.[result.arcs && result.relations ? 'success' : 'warning']?.(line, '小白X总结');
+    renderDiag();
+}
+
+async function diagText(withReply) {
+    const stored = storedCounts(ctx()?.chatMetadata);
+    const last = diag.last;
+    const lines = [
+        `补丁 1.1.0：${diag.hooked && window.fetch?.__lwbSummaryFix ? '已生效' : '已加载（请求可能经过其他扩展）'}`,
+        `小白X版本：${await lwbVersion()}`,
+        `本次打开后拦截到的总结：${diag.seen} 次`,
+        last ? `最近一次：${last.time}，模型 ${last.model}，状态 ${last.status ?? '等待返回'}` : '最近一次：还没有',
+        last ? `模型返回：${last.result || '等待返回'}` : '',
+        stored
+            ? `当前聊天已保存：时间线 ${stored.events}，档案 ${stored.arcs}，关系 ${stored.relations}，世界状态 ${stored.facts}`
+            : '当前聊天已保存：没读到总结数据',
+    ].filter(Boolean);
+    if (withReply && last?.reply) lines.push('', '--- 模型原文 ---', last.reply);
+    return lines.join('\n');
+}
+
+async function renderDiag() {
+    const box = document.querySelector('.lwb-fix-text');
+    if (box) box.textContent = await diagText(false);
+}
+
+async function copyText(text) {
+    try {
+        await navigator.clipboard.writeText(text);
+        window.toastr?.success?.('已复制');
+    } catch {
+        window.toastr?.warning?.('复制失败，请直接截图');
+    }
+}
+
+function buildPanel(container) {
+    if (document.querySelector('.lwb-fix-panel')) return;
+    const panel = document.createElement('div');
+    panel.className = 'lwb-fix-panel';
+    panel.innerHTML = `
+        <div class="inline-drawer">
+            <div class="inline-drawer-toggle inline-drawer-header">
+                <b>小白X总结补丁</b>
+                <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+            </div>
+            <div class="inline-drawer-content">
+                <div class="lwb-fix-text" style="white-space:pre-wrap;line-height:1.7;padding:6px 0"></div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                    <div class="menu_button lwb-fix-refresh" style="width:auto">刷新</div>
+                    <div class="menu_button lwb-fix-copy" style="width:auto">复制诊断和模型原文</div>
+                </div>
+                <small>模型原文里有剧情内容，发给别人前留意一下。</small>
+            </div>
+        </div>`;
+    container.appendChild(panel);
+    panel.querySelector('.lwb-fix-refresh').addEventListener('click', renderDiag);
+    panel.querySelector('.lwb-fix-copy').addEventListener('click', async () => copyText(await diagText(true)));
+    panel.querySelector('.inline-drawer-toggle').addEventListener('click', renderDiag);
+    renderDiag();
+}
+
+function mountPanel(tries = 0) {
+    const container = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
+    if (container) buildPanel(container);
+    else if (tries < 60) setTimeout(() => mountPanel(tries + 1), 500);
 }
 
 function install() {
     if (window.__lwbSummaryFix) return;
     window.__lwbSummaryFix = true;
     const original = window.fetch;
-    window.fetch = async function (input, init) {
-        let patched = false;
+    const patchedFetch = async function (input, init) {
+        let entry = null;
         try {
             const url = typeof input === 'string' ? input : input?.url || String(input || '');
             if (url.includes(GENERATE_PATH) && typeof init?.body === 'string' && init.body.includes('mindful_prelude')) {
                 const body = JSON.parse(init.body);
-                patched = patchBody(body);
-                if (patched) init = { ...init, body: JSON.stringify(body) };
+                if (patchBody(body)) {
+                    init = { ...init, body: JSON.stringify(body) };
+                    entry = { time: new Date().toLocaleTimeString(), model: String(body.model || '未知') };
+                    diag.seen++;
+                    diag.last = entry;
+                }
             }
         } catch (err) {
             console.warn('[小白X总结补丁] 没能修改请求，按原样发送', err);
         }
-        const response = await original.call(this, input, init);
-        if (patched) {
+        let response;
+        try {
+            response = await original.call(this, input, init);
+        } catch (err) {
+            if (entry) entry.result = `请求失败：${err?.message || err}`;
+            throw err;
+        }
+        if (entry) {
             try {
-                report(response.clone()).catch(() => {});
-            } catch { /* 只影响提示，不影响总结 */ }
+                report(response.clone(), entry).catch((err) => { entry.result = `读取返回失败：${err?.message || err}`; });
+            } catch { /* 只影响诊断，不影响总结 */ }
         }
         return response;
     };
+    patchedFetch.__lwbSummaryFix = true;
+    window.fetch = patchedFetch;
+    diag.hooked = true;
 }
 
-if (typeof window !== 'undefined') install();
+if (typeof window !== 'undefined') {
+    install();
+    if (typeof document !== 'undefined') mountPanel();
+}
